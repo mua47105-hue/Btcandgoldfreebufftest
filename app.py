@@ -6,6 +6,7 @@ Runs on Hugging Face Spaces with Gradio. Features:
 • Telegram alerts for high-conflict situations
 • Background scheduling with keep-alive ping endpoint
 """
+import concurrent.futures
 import logging
 import threading
 import time
@@ -88,7 +89,21 @@ def run_analysis_pipeline() -> dict:
         # 1. Fetch data (Binance primary for BTC, Twelve Data primary for Gold)
         _log("Fetching market data...")
 
-        btc_1h = fetch_btc_ohlcv(interval="1h", limit=1500)
+        # ⚡ Bolt Optimization: Run API calls concurrently to reduce I/O wait time.
+        # Expected Impact: Reduces data fetch time from ~30s to ~15s (network dependent).
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+            f_btc_1h = executor.submit(fetch_btc_ohlcv, interval="1h", limit=1500)
+            f_btc_daily = executor.submit(fetch_btc_daily, 90)
+            f_gold_1h = executor.submit(fetch_gold_ohlcv, interval="1h", limit=1500)
+            f_gold_daily = executor.submit(fetch_gold_daily, 90)
+            f_fear_greed = executor.submit(fetch_fear_greed_index, 30)
+
+            btc_1h = f_btc_1h.result()
+            btc_daily = f_btc_daily.result()
+            gold_1h = f_gold_1h.result()
+            gold_daily = f_gold_daily.result()
+            fear_greed = f_fear_greed.result()
+
         # 4H proxy from 1H data via resample
         if not btc_1h.empty:
             btc_4h_proxy = btc_1h.resample("4h").agg({
@@ -98,9 +113,6 @@ def run_analysis_pipeline() -> dict:
         else:
             btc_4h_proxy = pd.DataFrame()
 
-        btc_daily = fetch_btc_daily(90)
-
-        gold_1h = fetch_gold_ohlcv(interval="1h", limit=1500)
         if not gold_1h.empty:
             gold_4h_proxy = gold_1h.resample("4h").agg({
                 "Open": "first", "High": "max", "Low": "min",
@@ -109,9 +121,6 @@ def run_analysis_pipeline() -> dict:
         else:
             gold_4h_proxy = pd.DataFrame()
 
-        gold_daily = fetch_gold_daily(90)
-
-        fear_greed = fetch_fear_greed_index(30)
         _log(f"Fear & Greed Index: {fear_greed.get('value', 'N/A')}")
 
         # 2. Run contradiction detection
@@ -140,21 +149,23 @@ def run_analysis_pipeline() -> dict:
         # 3. Generate LLM analysis for triggered contradictions
         _log("Generating LLM analysis...")
 
-        btc_llm = ""
-        gold_llm = ""
-
         btc_triggered = [c for c in btc_analysis.contradictions if c.triggered]
         gold_triggered = [c for c in gold_analysis.contradictions if c.triggered]
 
-        if btc_triggered:
-            btc_llm = generate_analysis(btc_analysis)
-        else:
-            btc_llm = "No significant contradictions detected. Market signals are aligned."
+        # ⚡ Bolt Optimization: Run LLM analysis concurrently for both assets.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            if btc_triggered:
+                f_btc_llm = executor.submit(generate_analysis, btc_analysis)
+            else:
+                f_btc_llm = None
 
-        if gold_triggered:
-            gold_llm = generate_analysis(gold_analysis)
-        else:
-            gold_llm = "No significant contradictions detected. Market signals are aligned."
+            if gold_triggered:
+                f_gold_llm = executor.submit(generate_analysis, gold_analysis)
+            else:
+                f_gold_llm = None
+
+            btc_llm = f_btc_llm.result() if f_btc_llm else "No significant contradictions detected. Market signals are aligned."
+            gold_llm = f_gold_llm.result() if f_gold_llm else "No significant contradictions detected. Market signals are aligned."
 
         # 4. Send Telegram notifications — ONLY when score >= threshold
         #    This prevents alert fatigue (no more 48 messages/day of noise)
